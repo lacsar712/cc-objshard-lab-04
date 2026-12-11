@@ -1,0 +1,23 @@
+name: cc-objshard-lab-objshard-04
+services:
+  objshard:
+    build: ./backend
+    container_name: cc-objshard-lab-objshard-04
+    ports: ["15303:15300"]
+    volumes:
+      - objshard_sqlite:/data
+      - ./frontend:/app/frontend:ro
+      - ./backend/fixtures:/app/backend/fixtures:ro
+    environment:
+      OBJSHARD_DATA: /data
+      OBJSHARD_PORT: "15300"
+      PYTHONPATH: /app/backend
+      LAB_FRONTEND: /app/frontend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:15300/login', timeout=5)"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 15s
+volumes:
+  objshard_sqlite:

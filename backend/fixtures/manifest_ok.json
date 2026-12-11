@@ -1,0 +1,10 @@
+{
+  "parts": [
+    {"part_number": 1, "hex": "73686172642d706172742d616c7068612d3031"},
+    {"part_number": 2, "hex": "73686172642d706172742d627261766f2d30322121"}
+  ],
+  "abort_days": 3,
+  "expire_days": 30,
+  "age_days": 0,
+  "incomplete": false
+}

@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>分片完整性台 · 分片落盘</title>
+  <link rel="stylesheet" href="/static/css/objshard.css" />
+</head>
+<body class="os-shell">
+<nav class="os-top"><span class="brand">分片完整性台</span>
+<a href="/buckets.html">桶册</a>
+<a href="/sessions.html">会话</a>
+<a href="/parts.html">落盘</a>
+<a href="/etags.html">ETag链</a>
+<a href="/completes.html">合并</a>
+<a href="/lifecycles.html">生命周期</a>
+<a href="/releases.html">出站</a>
+<button type="button" id="btn-logout">退出</button></nav>
+  <div class="os-main">
+    <header class="os-head">
+      <h1>分片落盘</h1>
+      <p class="muted">桶册登记 → 分片会话 → 分片落盘 → ETag链核验 → 合并完成 → 生命周期策略 → 出站签发</p>
+      <p id="session-banner" class="muted">加载会话…</p>
+    </header>
+    <div id="flash-bar" class="flash hidden"></div>
+    <section class="card">
+      <div class="card-head"><h2>在册数据</h2><button type="button" id="btn-refresh">刷新</button></div>
+      <div id="data-table"></div>
+    </section>
+    <section class="card">
+      <h2>本页写入</h2>
+      <form id="action-form" class="grid-form" data-write-only>
+        <label>分片号<input name="part_no" type="text" required /></label>
+        <label>会话号<input name="session_no" type="text" required /></label>
+        <label>落盘字节<input name="byte_len" type="number" step="any" required /></label>
+        <label>分片摘要<input name="body_md5" type="text" required /></label>
+        <label>状态<select name="status"><option value="草稿">草稿</option><option value="进行中">进行中</option><option value="待核">待核</option><option value="已核对">已核对</option><option value="待合并">待合并</option><option value="已合并">已合并</option><option value="已过期">已过期</option><option value="已中止">已中止</option><option value="缺口">缺口</option><option value="摘要不符">摘要不符</option><option value="尺寸越界">尺寸越界</option><option value="已完成">已完成</option><option value="已签发">已签发</option><option value="待出站">待出站</option><option value="策略生效">策略生效</option><option value="观察中">观察中</option></select></label>
+        <label>备注<input name="note" /></label>
+        <button type="submit">提交写入</button>
+      </form>
+    </section>
+    <section class="card">
+      <h2>本页汇总</h2>
+      <pre id="summary-box" class="mono"></pre>
+    </section>
+    <section class="card">
+      <h2>值班核对</h2>
+      <pre id="checks-box" class="mono">加载中…</pre>
+    </section>
+    <section class="card">
+      <h2>联读</h2>
+      <div class="row">
+        <label>引用键<input id="cross-ref" placeholder="桶代号或会话号" /></label>
+        <button type="button" id="btn-cross">联读</button>
+      </div>
+      <pre id="cross-out" class="mono"></pre>
+      <div id="readiness-box" class="muted" style="margin-top:10px"></div>
+    </section>
+
+    <section class="card">
+      <h2>落盘探测</h2>
+      <div class="row">
+        <label>分片号<input id="probe-no" value="1" /></label>
+        <label>末片（1是0否）<input id="probe-last" value="1" /></label>
+        <label>声明长度<input id="probe-size" placeholder="可空" /></label>
+      </div>
+      <label>十六进制实体<textarea id="probe-hex" rows="3" placeholder="例如 6162636465663738"></textarea></label>
+      <button type="button" id="btn-probe">探测落盘</button>
+      <pre id="probe-out" class="mono"></pre>
+    </section>
+    <section class="card">
+      <h2>阻断队列</h2>
+      <div id="triage-hint" class="muted">加载中…</div>
+    </section>
+  </div>
+  <script src="/static/js/common.js"></script>
+  <script src="/static/js/pages/parts.js"></script>
+</body>
+</html>

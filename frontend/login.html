@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>分片完整性台 · 登录</title>
+  <link rel="stylesheet" href="/static/css/objshard.css" />
+</head>
+<body class="login-wrap">
+  <main class="login-card">
+    <h1>对象分片上传与完整性链</h1>
+    <p class="muted">登录账号 admin，密码 admin123（值班写口）。只读账号 observer，密码同样是 admin123。<br/>桶册登记 → 分片会话 → 分片落盘 → ETag链核验 → 合并完成 → 生命周期策略 → 出站签发</p>
+    <form id="login-form">
+      <label>账号<input name="username" value="admin" autocomplete="username" required /></label>
+      <label>密码<input name="password" type="password" value="admin123" autocomplete="current-password" required /></label>
+      <button type="submit">登录进入</button>
+    </form>
+    <p id="login-error" class="flash hidden"></p>
+  </main>
+  <script src="/static/js/common.js"></script>
+  <script>
+    document.getElementById("login-form").addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      try {
+        await OS.api("POST", "/api/login", { username: fd.get("username"), password: fd.get("password") });
+        location.href = "/buckets.html";
+      } catch (ex) {
+        const err = document.getElementById("login-error");
+        err.textContent = String(ex.message || ex);
+        err.classList.remove("hidden");
+      }
+    });
+  </script>
+</body>
+</html>
