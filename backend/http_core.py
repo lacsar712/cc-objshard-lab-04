@@ -51,6 +51,17 @@ def _finish(triple, cookie=None, clear=None, redir=None):
     return status, payload, ctype, cookie, clear, redir
 
 
+def _value_error(exc: ValueError):
+    # 合并未闭环等状态冲突：用异常上挂的 status_code（默认 400），并回传门闩明细。
+    code = int(getattr(exc, "status_code", 400) or 400)
+    payload = {"error": str(exc)}
+    gate = getattr(exc, "gate", None)
+    if gate:
+        payload["gate"] = gate
+        payload["blocked"] = True
+    return json_bytes(payload, code)
+
+
 def handle(method: str, path: str, body: dict | None, cookies: dict, headers: dict, path_params: dict | None = None):
     class Req:
         pass
@@ -129,6 +140,14 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
         except PermissionError:
             return _finish(json_bytes({"error": "未登录"}, 401))
         return _finish(json_bytes(gate.run_probe(body or {})))
+    if method == "GET" and path == "/api/gate/merge-closure":
+        try:
+            require_login(req)
+        except PermissionError:
+            return _finish(json_bytes({"error": "未登录"}, 401))
+        from services import merge_gate
+
+        return _finish(json_bytes(merge_gate.closure_overview()))
 
     if path.startswith("/api/shard/") and method == "POST":
         try:
@@ -214,7 +233,7 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             try:
                 item = svc.create_item(body or {}, user["username"])
             except ValueError as exc:
-                return _finish(json_bytes({"error": str(exc)}, 400))
+                return _finish(_value_error(exc))
             return _finish(json_bytes({"item": item}))
         if path.startswith(base + "/") and path.endswith("/status") and method == "POST":
             try:
@@ -230,7 +249,7 @@ def handle(method: str, path: str, body: dict | None, cookies: dict, headers: di
             try:
                 item = svc.update_status(item_id, str((body or {}).get("status") or ""), user["username"])
             except ValueError as exc:
-                return _finish(json_bytes({"error": str(exc)}, 400))
+                return _finish(_value_error(exc))
             return _finish(json_bytes({"item": item}))
 
     return 404, "未找到".encode("utf-8"), "text/plain; charset=utf-8", None, None, None

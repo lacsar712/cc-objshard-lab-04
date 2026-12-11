@@ -5,24 +5,29 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services import merge_gate
 from services.policy import validate_status
 
 _NUM = ('merged_bytes',)
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
-    with connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM merge_complete ORDER BY id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-    return [dict(r) for r in rows]
+    # 合并完成联读 ETag链 → 分片会话，带出归属桶/对象键与闭环状态。
+    return merge_gate.merges_view()[:limit]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM merge_complete WHERE id=?", (item_id,)).fetchone()
-    return dict(row) if row else None
+        if not row:
+            return None
+        merges = merge_gate._merge_rows(conn)
+    base = dict(row)
+    for m in merges:
+        if m.get("id") == base.get("id"):
+            base = m
+            break
+    return merge_gate.enrich_merge(base)
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -44,13 +49,15 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
     cols = ['merge_no', 'chain_no', 'object_etag', 'merged_bytes', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO merge_complete (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
-            values,
-        )
-        conn.commit()
-        item_id = int(cur.lastrowid)
+    # 与策略写口共用同一把写锁：详情写口与策略写口并发时互斥，避免状态被交错搅偏。
+    with merge_gate.WRITE_LOCK:
+        with connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO merge_complete (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
+                values,
+            )
+            conn.commit()
+            item_id = int(cur.lastrowid)
     audit("merge_complete", item_id, "create", "合并完成写入", actor)
     item = get_item(item_id)
     if not item:
@@ -65,12 +72,13 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
-    with connect() as conn:
-        conn.execute(
-            "UPDATE merge_complete SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
-        )
-        conn.commit()
+    with merge_gate.WRITE_LOCK:
+        with connect() as conn:
+            conn.execute(
+                "UPDATE merge_complete SET status=?, updated_at=? WHERE id=?",
+                (status, now_iso(), item_id),
+            )
+            conn.commit()
     audit("merge_complete", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -81,14 +89,23 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
 def summarize() -> dict[str, Any]:
     rows = list_items(500)
     by_status: dict[str, int] = {}
+    closed = 0
+    unclosed = 0
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+        if row.get("merge_closed"):
+            closed += 1
+        else:
+            unclosed += 1
     return {
         "title": "合并完成",
         "table": "merge_complete",
         "total": len(rows),
         "by_status": by_status,
+        "closed": closed,
+        "unclosed": unclosed,
+        "merge_blocked": unclosed > 0,
     }
 
 
@@ -107,6 +124,7 @@ def page_bundle() -> dict[str, Any]:
         "sample": rows[:3],
         "note": "合并完成承接对象分片主链，下游联读走完整性门闩。",
         "key_field": "merge_no",
+        "gate": merge_gate.closure_overview(),
     }
 
 def comp_check_01() -> str:

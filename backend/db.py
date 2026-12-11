@@ -126,14 +126,35 @@ def now_iso() -> str:
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path())
+    # timeout + busy_timeout：高并发下写锁等待而不是直接 SQLITE_BUSY 报错；
+    # WAL：读写并发更稳，压测下保证策略保存接口零失败。
+    conn = sqlite3.connect(db_path(), timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.DatabaseError:
+        pass
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    # 策略主行唯一：同一桶只保留一条主行（并发双写兜底去重，保留最新一条），
+    # 再建唯一索引，从数据库层面杜绝策略主行双写。
+    conn.execute(
+        "DELETE FROM lifecycle_policy WHERE id NOT IN "
+        "(SELECT MAX(id) FROM lifecycle_policy GROUP BY bucket_code)"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_lifecycle_policy_bucket "
+        "ON lifecycle_policy(bucket_code)"
+    )
 
 
 def ensure_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
 
 

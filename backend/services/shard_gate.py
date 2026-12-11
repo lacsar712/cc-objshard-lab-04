@@ -109,6 +109,21 @@ def triage() -> dict[str, Any]:
         if bad:
             items.append({"kind": "链上异常", "ref": title, "text": f"有{bad}条异常状态"})
     items.extend(_review_sessions())
+    # 合并未闭环：合并完成、生命周期策略、分片会话三处一并给出阻断提示。
+    from services import merge_gate
+
+    for m in merge_gate.unclosed_merges():
+        obj = str(m.get("object_key") or m.get("bucket_code") or "未知对象")
+        items.append(
+            {
+                "kind": "合并未闭环",
+                "ref": str(m.get("merge_no") or ""),
+                "text": (
+                    f"{obj} 分片字节流重组未闭环，生命周期策略禁止新增规则，"
+                    "分片会话队列不可下发策略"
+                ),
+            }
+        )
     from services.rules import all_rule_entries
 
     for entry in all_rule_entries():

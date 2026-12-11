@@ -2,12 +2,46 @@
 """对象分片完整性台 · 生命周期策略。"""
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from db import audit, connect, now_iso
+from services import merge_gate
 from services.policy import validate_status
 
 _NUM = ('abort_days', 'expire_days')
+
+# 每个桶一把锁：针对同一未闭环对象的两路并发抢存互斥，
+# 配合全局 WRITE_LOCK 与数据库唯一索引，杜绝策略主行双写。
+_BUCKET_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _bucket_lock(bucket: str) -> threading.Lock:
+    with _LOCKS_GUARD:
+        lock = _BUCKET_LOCKS.get(bucket)
+        if lock is None:
+            lock = threading.Lock()
+            _BUCKET_LOCKS[bucket] = lock
+    return lock
+
+
+def _enrich(row: dict[str, Any], states: dict[str, dict] | None = None) -> dict[str, Any]:
+    """给策略主行补上"与合并状态账实相符"的核对字段。
+
+    未闭环下的策略属于影子策略，不能当作生效规则。
+    """
+    row = dict(row)
+    if states is None:
+        states = merge_gate.bucket_states()
+    st = states.get(str(row.get("bucket_code") or ""), {"blocked": False, "reason": ""})
+    blocked = bool(st.get("blocked"))
+    row["merge_closed"] = not blocked
+    row["closure_state"] = "未闭环" if blocked else "已闭环"
+    row["shadow"] = blocked
+    row["effective"] = not blocked
+    row["blocked_reason"] = str(st.get("reason") or "")
+    return row
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -16,13 +50,14 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
             "SELECT * FROM lifecycle_policy ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    return [dict(r) for r in rows]
+        states = merge_gate.bucket_states(conn)
+    return [_enrich(r, states) for r in rows]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM lifecycle_policy WHERE id=?", (item_id,)).fetchone()
-    return dict(row) if row else None
+    return _enrich(dict(row)) if row else None
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -38,19 +73,42 @@ def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
                 data[key] = float(data[key])
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"{key}须为数字") from exc
-    data["created_at"] = now_iso()
-    data["updated_at"] = now_iso()
+    bucket = str(data["bucket_code"])
+    now = now_iso()
+    data["created_at"] = now
+    data["updated_at"] = now
     data["actor"] = actor or "system"
     cols = ['policy_no', 'bucket_code', 'abort_days', 'expire_days', 'status', 'note', 'actor', 'created_at', 'updated_at']
     values = [data.get(col) for col in cols]
     placeholders = ", ".join("?" for _ in cols)
-    with connect() as conn:
-        cur = conn.execute(
-            "INSERT INTO lifecycle_policy (" + ", ".join(cols) + ") VALUES (" + placeholders + ")",
-            values,
-        )
-        conn.commit()
-        item_id = int(cur.lastrowid)
+    # 互斥临界区：同一桶串行 + 全局写锁 + 数据库事务，门闩判定与主行落库同生共死。
+    with _bucket_lock(bucket):
+        with merge_gate.WRITE_LOCK:
+            conn = connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                gate = merge_gate.bucket_gate(bucket, conn=conn)
+                if gate["blocked"]:
+                    raise merge_gate.MergeNotClosed(gate["reason"], gate)
+                # 策略主行 upsert：同一桶只留一条主行，并发抢存幂等，绝不双写。
+                conn.execute(
+                    "INSERT INTO lifecycle_policy (" + ", ".join(cols) + ") VALUES (" + placeholders + ") "
+                    "ON CONFLICT(bucket_code) DO UPDATE SET "
+                    "policy_no=excluded.policy_no, abort_days=excluded.abort_days, "
+                    "expire_days=excluded.expire_days, status=excluded.status, "
+                    "note=excluded.note, actor=excluded.actor, updated_at=excluded.updated_at",
+                    values,
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT id FROM lifecycle_policy WHERE bucket_code=?", (bucket,)
+                ).fetchone()
+                item_id = int(row["id"])
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
     audit("lifecycle_policy", item_id, "create", "生命周期策略写入", actor)
     item = get_item(item_id)
     if not item:
@@ -65,12 +123,18 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
-    with connect() as conn:
-        conn.execute(
-            "UPDATE lifecycle_policy SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
-        )
-        conn.commit()
+    # 未闭环的影子策略严禁落成生效规则。
+    if status in merge_gate.EFFECTIVE_STATUSES:
+        gate = merge_gate.bucket_gate(str(old.get("bucket_code") or ""))
+        if gate["blocked"]:
+            raise merge_gate.MergeNotClosed(gate["reason"], gate)
+    with merge_gate.WRITE_LOCK:
+        with connect() as conn:
+            conn.execute(
+                "UPDATE lifecycle_policy SET status=?, updated_at=? WHERE id=?",
+                (status, now_iso(), item_id),
+            )
+            conn.commit()
     audit("lifecycle_policy", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -81,14 +145,27 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
 def summarize() -> dict[str, Any]:
     rows = list_items(500)
     by_status: dict[str, int] = {}
+    effective = 0
+    shadow = 0
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+        if row.get("shadow"):
+            shadow += 1
+        else:
+            effective += 1
+    overview = merge_gate.closure_overview()
     return {
         "title": "生命周期策略",
         "table": "lifecycle_policy",
         "total": len(rows),
         "by_status": by_status,
+        "effective": effective,
+        "shadow": shadow,
+        "reconciled": effective,
+        "merge_blocked": overview["blocked"],
+        "unclosed_count": overview["unclosed_count"],
+        "blocked_reason": overview["reason"],
     }
 
 
@@ -107,6 +184,7 @@ def page_bundle() -> dict[str, Any]:
         "sample": rows[:3],
         "note": "生命周期策略承接对象分片主链，下游联读走完整性门闩。",
         "key_field": "policy_no",
+        "gate": merge_gate.closure_overview(),
     }
 
 def life_check_01() -> str:

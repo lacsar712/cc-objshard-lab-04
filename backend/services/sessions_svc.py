@@ -5,9 +5,17 @@ from __future__ import annotations
 from typing import Any
 
 from db import audit, connect, now_iso
+from services import merge_gate
 from services.policy import validate_status
 
 _NUM = ('part_size', 'declared_parts')
+
+
+def _enrich(row: dict[str, Any], merges: list[dict] | None = None) -> dict[str, Any]:
+    """给会话行补上"可下发策略"状态。未闭环对象一律不可下发，绝不并写。"""
+    row = dict(row)
+    row.update(merge_gate.session_dispatch(row, merges))
+    return row
 
 
 def list_items(limit: int = 200) -> list[dict[str, Any]]:
@@ -16,13 +24,14 @@ def list_items(limit: int = 200) -> list[dict[str, Any]]:
             "SELECT * FROM shard_session ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
-    return [dict(r) for r in rows]
+        merges = merge_gate._merge_rows(conn)
+    return [_enrich(r, merges) for r in rows]
 
 
 def get_item(item_id: int) -> dict[str, Any] | None:
     with connect() as conn:
         row = conn.execute("SELECT * FROM shard_session WHERE id=?", (item_id,)).fetchone()
-    return dict(row) if row else None
+    return _enrich(dict(row)) if row else None
 
 
 def create_item(payload: dict[str, Any], actor: str) -> dict[str, Any]:
@@ -65,12 +74,19 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
     old = get_item(item_id)
     if not old:
         raise ValueError("记录不存在")
-    with connect() as conn:
-        conn.execute(
-            "UPDATE shard_session SET status=?, updated_at=? WHERE id=?",
-            (status, now_iso(), item_id),
+    # 未闭环对象严禁在会话队列里被标成可下发/策略生效。
+    if status in merge_gate.EFFECTIVE_STATUSES and not old.get("policy_dispatchable"):
+        raise merge_gate.MergeNotClosed(
+            str(old.get("blocked_reason") or merge_gate.UNCLOSED_REASON),
+            {"session_no": old.get("session_no"), "blocked": True},
         )
-        conn.commit()
+    with merge_gate.WRITE_LOCK:
+        with connect() as conn:
+            conn.execute(
+                "UPDATE shard_session SET status=?, updated_at=? WHERE id=?",
+                (status, now_iso(), item_id),
+            )
+            conn.commit()
     audit("shard_session", item_id, "status", str(old.get("status")) + " -> " + status, actor)
     item = get_item(item_id)
     if not item:
@@ -81,14 +97,22 @@ def update_status(item_id: int, status: str, actor: str) -> dict[str, Any]:
 def summarize() -> dict[str, Any]:
     rows = list_items(500)
     by_status: dict[str, int] = {}
+    dispatchable = 0
+    blocked = 0
     for row in rows:
         label = str(row.get("status") or "未知")
         by_status[label] = by_status.get(label, 0) + 1
+        if row.get("policy_dispatchable"):
+            dispatchable += 1
+        else:
+            blocked += 1
     return {
         "title": "分片会话",
         "table": "shard_session",
         "total": len(rows),
         "by_status": by_status,
+        "dispatchable": dispatchable,
+        "blocked": blocked,
     }
 
 
@@ -107,6 +131,7 @@ def page_bundle() -> dict[str, Any]:
         "sample": rows[:3],
         "note": "分片会话承接对象分片主链，下游联读走完整性门闩。",
         "key_field": "session_no",
+        "gate": merge_gate.closure_overview(),
     }
 
 def sess_check_01() -> str:

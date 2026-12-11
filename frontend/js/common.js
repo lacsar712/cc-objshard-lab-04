@@ -54,6 +54,25 @@ window.OS = {
       });
     }
     this.renderChainHint();
+    this.renderMergeGate();
+  },
+  renderMergeGate() {
+    // 合并未闭环阻断横幅：合并完成、生命周期策略、分片会话三处一并提示。
+    this.get("/api/gate/merge-closure").then((data) => {
+      if (!data || !data.blocked) return;
+      const main = document.querySelector(".os-main") || document.body;
+      if (document.getElementById("merge-gate-banner")) return;
+      const div = document.createElement("div");
+      div.id = "merge-gate-banner";
+      div.className = "flash err";
+      const items = (data.unclosed || []).map((m) =>
+        (m.merge_no || "") + "(" + (m.object_key || m.bucket_code || "未知对象") + ")"
+      ).join("、");
+      div.textContent = "合并未闭环阻断：" + (data.reason || "分片字节流重组未闭环") +
+        (items ? " · 涉及 " + items : "") +
+        "。生命周期策略禁止新增规则，分片会话队列不可下发策略。";
+      main.insertBefore(div, main.firstChild);
+    }).catch(() => {});
   },
   renderChainHint() {
     const box = document.getElementById("triage-hint");
